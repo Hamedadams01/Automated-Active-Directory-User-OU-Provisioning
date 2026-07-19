@@ -1,93 +1,73 @@
-## JML Automation: Bulk User Provisioning with PowerShell
- 
+
+ # Automated Bulk User Provisioning with PowerShell and Active Directory
+
+A PowerShell-based workflow for provisioning new Active Directory user accounts in bulk from a CSV file — routing each user into the correct department OU, adding them to the correct security group, generating a unique password, skipping duplicates, and logging every action.
+
 ## Overview
- 
-Building on the manually-created OU/department structure in the [Active Directory lab](../Active-Directory/README.md), this project automates the **Joiner** stage of the Joiner-Mover-Leaver lifecycle: bulk-provisioning new hires from a CSV export directly into the correct departmental OU and security group, with unique passwords and a full audit log — instead of creating each account by hand.
- 
+
+Previously, users were added to Active Directory by hand across five departments (Finance, Sales, Marketing, HR, IT). This project replaces that manual process with a script that reads a CSV of new hires and provisions them automatically — while checking for existing accounts, routing users to the right OU, and keeping an audit trail.
+
+## Environment
+
+- Windows Server 2019
+- Active Directory Domain Services (domain: `Houtech.local`)
+- PowerShell (ActiveDirectory module)
+- VirtualBox
+
 ## Objectives
- 
-- Import a CSV of new hires (First Name, Last Name, Department, Title) and provision each as an AD user
-- Route each user into the correct departmental OU automatically based on their `Department` field
-- Add each user to the matching departmental security group
-- Generate a unique random password per user instead of one shared password
-- Validate department values up front and flag anything unrecognized, rather than silently mis-filing it
-- Skip (not error on) users who already exist, so the script is safe to re-run
-- Log every action — created, skipped, or failed — to a CSV audit trail with timestamps
+
+- Audit existing users per department before making changes
+- Build and verify a clean CSV data source
+- Route new users into the correct department OU automatically
+- Add new users to the correct department security group
+- Generate a unique password per account and force a password change at first login
+- Skip existing users instead of creating duplicates or erroring out
+- Log every action taken for auditability
+
 ## Process
- 
-### 1. Starting state: departmental OUs and existing users
- 
-Before automating new hires, the domain already had the departmental OU structure in place from the AD lab build-out (Sales, Finance, Marketing, HR, IT, Management), each with its own security group.
- 
-![Department OU structure](screenshots/01-department-ou-structure.png)
-![Existing Sales Department users](screenshots/02-sales-department-existing.png)
-![Existing Finance Department users](screenshots/03-finance-department-existing.png)
-![Existing HR Department users](screenshots/04-hr-department-existing.png)
-![Existing Marketing Department users](screenshots/05-marketing-department-existing.png)
- 
-### 2. The new-hire CSV
- 
-New hires are exported to `NewUsers.csv` in `C:\AutoProvision`, with one row per user: First Name, Last Name, Department, Title.
- 
-![NewUsers.csv content](screenshots/06-newusers-csv-content.png)
-![Import-Csv output confirming parsed data](screenshots/07-import-csv-verified.png)
- 
-### 3. First attempt: script fails to parse
- 
-The first version of `Provision.ps1` was pasted into Notepad through a screenshot/clipboard path, which silently converted straight quotes into curly quotes. PowerShell's parser choked on them:
- 
-```
-Unexpected token 'in' in expression or statement.
-Missing closing ')' in expression.
-```
- 
-![Parse error from curly-quote corruption](screenshots/08-parse-error-curly-quotes.png)
- 
-**Fix:** wrote the script directly into the file using a PowerShell here-string instead of pasting through Notepad's GUI, which eliminates the character-encoding path entirely:
- 
-```powershell
-@'
-... script contents ...
-'@ | Set-Content -Path C:\AutoProvision\Provision.ps1
-```
- 
-![Here-string method used to write the script cleanly](screenshots/09-heredoc-fix.png)
- 
-### 4. Final script logic
- 
-The rewritten script adds several safeguards beyond the original bulk-create loop:
- 
-- **Upfront department validation** — warns on any department not in the known list instead of silently defaulting
-- **Per-user random password generation** (`New-RandomPassword` function) instead of one shared password across all accounts
-- **Skip-if-exists check** via `Get-ADUser -Filter "SamAccountName -eq..."` so re-running the script is safe
-- **try/catch around `New-ADUser`** so a bad row logs an error instead of halting the whole batch
-- **`Add-ADGroupMember`** to place the new user in their departmental security group
-- **CSV audit log** (`ProvisionLog.csv`) recording timestamp, user, action (Created/Skipped/Error), and detail for every row processed
-![Provision.ps1 — validation and password generation](screenshots/10-script-validation-logic.png)
-![Provision.ps1 — skip-if-exists and try block](screenshots/11-script-skip-and-try.png)
-![Provision.ps1 — catch block and log export](screenshots/12-script-catch-and-log.png)
- 
-### 5. Running the script
- 
-![Script run showing duplicate-account handling](screenshots/13-script-run-output.png)
- 
-### 6. Validating results in Active Directory
- 
-Confirmed new users landed in the correct security groups:
- 
-![Get-ADGroupMember confirming Sales Department membership](screenshots/14-adgroupmember-sales.png)
-![Get-ADGroupMember confirming Marketing membership](screenshots/15-adgroupmember-marketing.png)
-![Get-ADGroupMember -Recursive confirming clean group membership](screenshots/16-adgroupmember-recursive-clean.png)
- 
-### 7. Audit trail
- 
-`ProvisionLog.csv` captures every action taken, including per-user generated passwords and which rows were skipped as duplicates on re-run:
- 
-![ProvisionLog.csv showing Created entries with unique passwords](screenshots/17-provisionlog-created.png)
-![ProvisionLog.csv showing Skipped entries for duplicate rows](screenshots/18-provisionlog-skipped.png)
- 
-## Lessons Learned
- 
-- **Paste path matters.** A script that looks identical on screen can fail to parse if it was pasted through a GUI app (Notepad) that silently smart-quotes straight characters. Writing scripts via `Set-Content` with a here-string avoids the problem entirely and is now my default for anything copied from documentation or notes.
-- **Silent defaults hide bugs.** An earlier version of this script had a `default` branch pointing to a nonexistent OU, which would only surface the first time a department outside Sales/Finance/Marketing showed up in the CSV. Validating input up front — and failing loudly — catches this before it silently misfiles a real user.
-- **Idempotency is a feature, not an afterthought.** Building the skip-if-exists check in from the start means this script can be re-run safely against the same CSV without needing to manually dedupe it first, which matters a lot for a process meant to run repeatedly.
+
+### Phase 1: Pre-Provisioning Audit
+1. Reviewed existing users in each department OU (Finance, HR, IT, Management, Marketing, Sales) in Active Directory Users and Computers.
+2. Identified a duplicate account caused by manual entry ("Mattew Tylor" vs. "Matthew Taylor"), confirming the need for a duplicate check in the script.
+
+### Phase 2: Building and Verifying the Data Source
+3. Created a CSV file (`NewUsers.csv`) listing FirstName, LastName, Department, and Title for 33 new hires.
+4. Verified the CSV with `Import-Csv | Format-Table -Autosize` to confirm all rows and columns read back correctly before scripting.
+
+### Phase 3: Writing and Debugging the Script
+5. Wrote a PowerShell script to import the CSV, loop through each user, and route them to the correct OU using a switch statement.
+6. Hit a parsing error after the script collapsed into a single line during a rebuild; diagnosed it from the "Unexpected token" errors pointing to line 1.
+7. Rewrote the script with proper line breaks and reran it — all 33 users processed with no errors.
+
+### Phase 4: Verification
+8. Ran the script against the full list, triggering expected "already exists" errors for users created manually earlier — confirming the duplicate check worked.
+9. Checked Active Directory Users and Computers directly to confirm new users landed in the correct department OUs (Sales, Finance, etc.).
+
+### Phase 5: Reviewing and Improving the Script
+10. Reviewed the finished script for gaps and found three: new users weren't added to their department security group, all accounts shared one password, and there was no record of what the script did.
+11. Added a config section (CSV path, log path, valid-department list) and a function to generate a random password per user.
+12. Added `Add-ADGroupMember` after `New-ADUser` so accounts are placed in the correct security group, not just the OU — wrapped in try/catch to log real errors without halting the script.
+13. Cleared the original 33 test accounts to reset to a clean baseline.
+14. Reran the updated script — CREATED lines confirmed new users and their group assignments; SKIP lines confirmed existing users were correctly bypassed.
+15. Validated group membership with `Get-ADGroupMember -Identity "#Sales_Department" -Recursive`.
+16. Reviewed `ProvisionLog.csv` to confirm every user touched by the script was logged with a timestamp and action (Created/Skipped).
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `NewUsers.csv` | Source data: FirstName, LastName, Department, Title for each new hire |
+| `Provision.ps1` | Main script — imports CSV, creates users, assigns OU/group, logs results |
+| `ProvisionLog.csv` | Audit log of every user processed and the action taken (Created/Skipped) |
+
+## Key Lessons
+
+- Validate source data (CSV) before wrapping automation around it.
+- A script that "runs without errors" isn't the same as a script that does everything it's supposed to — reviewing for silent gaps (e.g., missing group membership) caught issues a clean run didn't surface.
+- Logging and per-user random passwords turn a one-off script into something closer to a production-ready tool.
+
+## Possible Next Steps
+
+- Move department-to-OU and department-to-group mappings out of hardcoded switch statements and into a config file
+- Add a `-WhatIf` / dry-run mode for safer testing against production-like environments
+- Email generated passwords securely to a manager instead of storing them in plaintext during creation
